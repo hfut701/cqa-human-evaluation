@@ -104,7 +104,7 @@ def clear_user():
 
 user=st.session_state.get('evaluation_user')
 if not user:
-    st.title('CQA-RAG · 人工评估')
+    st.title('CQA-RAG · 新基线独立人工评估')
     st.caption('匿名回答成对比较 · Meta Stack Exchange / RPG Stack Exchange')
     with st.container(border=True):
         st.subheader('评估者登录')
@@ -156,7 +156,7 @@ if trial is None:
     st.write('所有评价结果已经保存到实验数据库。可以关闭浏览器。')
     st.stop()
 
-st.title('CQA-RAG 人工评估')
+st.title('CQA-RAG 新基线人工评估')
 st.caption(f'{domain} 数据集 · 第 {trial["ordinal"]} / {total} 次成对比较')
 if trial.get('is_demo'):
     st.warning('这是演示题目，不能用于正式研究结论。')
@@ -189,7 +189,7 @@ if trial.get('score_a') is not None and trial.get('score_b') is not None:
 
 with st.form(key=f'evaluation-{trial["id"]}'):
     st.subheader('整体有用性评分')
-    st.write('请根据当前问题的信息需求，综合判断回答在多大程度上能够为用户提供有用的信息，并分别对回答 A 和 B 进行1–7分评价。')
+    st.write('请根据当前问题的信息需求，评价每份回答在多大程度上能够为用户提供有用的信息。请综合考虑回答的相关性、正确性、完整性和易理解性，分别为回答 A 和 B 评分（**1–7 分，整数**）。')
     a_col, b_col = st.columns(2, gap='large')
     scale = list(range(1, 8))  # Never expose score 0.
     saved_a, saved_b = trial.get('score_a'), trial.get('score_b')

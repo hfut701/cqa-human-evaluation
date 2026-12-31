@@ -15,7 +15,7 @@ from pathlib import Path
 from sqlalchemy import create_engine, text
 
 OUR_METHOD = 'LUI-UGR'
-COMPARATORS = ['PostRAG', 'Qwen2.5-7B-Instruct']
+COMPARATORS = []  # one baseline name is stored in questions.baseline_method
 DIMENSIONS = ['overall', 'relevance', 'completeness', 'clarity', 'correctness']
 BASE_DIMENSIONS = DIMENSIONS[:4]
 CHOICES = {'A', 'TIE', 'B', 'UNABLE'}
@@ -43,8 +43,8 @@ DDL = [
     '''CREATE TABLE IF NOT EXISTS questions (
          id TEXT PRIMARY KEY, domain TEXT NOT NULL,
          question_text TEXT NOT NULL, reference_text TEXT NOT NULL,
-         answer_ours TEXT NOT NULL, answer_post TEXT NOT NULL,
-         answer_qwen TEXT NOT NULL, is_demo INTEGER NOT NULL DEFAULT 0)''',
+         answer_ours TEXT NOT NULL, answer_baseline TEXT NOT NULL,
+         baseline_method TEXT NOT NULL, is_demo INTEGER NOT NULL DEFAULT 0)''',
     '''CREATE TABLE IF NOT EXISTS trials (
          id TEXT PRIMARY KEY,
          evaluator_id TEXT NOT NULL REFERENCES evaluators(id),
@@ -76,97 +76,102 @@ def hash_code(code, salt_hex):
     return hashlib.pbkdf2_hmac('sha256', code.encode('utf8'), bytes.fromhex(salt_hex), 240_000).hex()
 
 
-def make_invites(engine):
-    """Return only NEW credentials; existing codes cannot be recovered."""
-    created = []
+def make_invites(engine, per_domain=5):
+    """Create independent codes for the new experiment."""
+    created=[]
     with engine.begin() as con:
         for domain in ('Meta', 'RPG'):
-            for i in range(1, 4):
-                eid = f'{domain.lower()}-{i:02d}'
-                found = con.execute(text('SELECT id FROM evaluators WHERE id=:eid'), {'eid':eid}).first()
-                if found:
+            for i in range(1, per_domain+1):
+                eid=f'{domain.lower()}-{i:02d}'
+                if con.execute(text('SELECT 1 FROM evaluators WHERE id=:eid'), {'eid':eid}).first():
                     continue
-                salt = secrets.token_hex(16)
-                code = secrets.token_urlsafe(20)
+                salt=secrets.token_hex(16)
+                code=secrets.token_urlsafe(20)
                 con.execute(text('''INSERT INTO evaluators (id,domain,salt,code_hash,created_at)
-                                    VALUES (:eid,:domain,:salt,:hashed,:created)'''),
-                            dict(eid=eid,domain=domain,salt=salt,hashed=hash_code(code,salt),created=now()))
-                created.append((eid, code))
+                                    VALUES (:eid,:domain,:salt,:code_hash,:created)'''),
+                            dict(eid=eid,domain=domain,salt=salt,
+                                 code_hash=hash_code(code,salt),created=now()))
+                created.append((eid,code))
     return created
 
 
 def validate_questions(items):
     if not isinstance(items,list) or not items:
         raise ValueError('题库必须是非空 JSON 数组')
-    seen=set()
+    seen=set(); baselines=set()
     for q in items:
         for k in ('id','domain','question','answers'):
-            if k not in q: raise ValueError(f'缺少字段 {k}: {q!r}')
+            if k not in q: raise ValueError(f'缺少字段 {k}')
         if q['id'] in seen: raise ValueError('重复题目 ID: '+str(q['id']))
         seen.add(q['id'])
         if q['domain'] not in ('Meta','RPG'): raise ValueError('domain 只能是 Meta/RPG')
         if not isinstance(q['question'],str) or not q['question'].strip(): raise ValueError('问题文本为空')
-        for method in [OUR_METHOD] + COMPARATORS:
-            if not isinstance(q['answers'].get(method),str) or not q['answers'][method].strip():
-                raise ValueError(f'缺少生成回答 {method}，问题 {q["id"]}')
+        answers=q['answers']
+        if not isinstance(answers,dict) or len(answers)!=2 or OUR_METHOD not in answers:
+            raise ValueError(f'问题 {q["id"]} 必须恰好有 LUI-UGR 和一个新基线回答')
+        for method, answer in answers.items():
+            if not isinstance(answer,str) or not answer.strip():
+                raise ValueError(f'缺少有效生成回答：{q["id"]} / {method}')
+            if method!=OUR_METHOD: baselines.add(method)
+    if len(baselines)!=1:
+        raise ValueError('整份题库必须只使用一个新基线名称：'+repr(sorted(baselines)))
     return items
 
 
 def import_questions(engine, items):
     validate_questions(items)
     with engine.begin() as con:
-        # No re-import once any assigned tasks exist; prevents inconsistency.
         if con.execute(text('SELECT 1 FROM trials LIMIT 1')).first():
-            raise ValueError('已有随机任务，禁止覆盖题库。请备份并创建新的实验数据库。')
+            raise ValueError('已存在评价任务，禁止覆盖题库')
         con.execute(text('DELETE FROM questions'))
         for q in items:
+            baseline=next(x for x in q['answers'] if x!=OUR_METHOD)
             con.execute(text('''INSERT INTO questions
-            (id,domain,question_text,reference_text,answer_ours,answer_post,answer_qwen,is_demo)
-            VALUES (:id,:domain,:question_text,:reference_text,:answer_ours,:answer_post,:answer_qwen,:is_demo)'''),
-            {'id':str(q['id']), 'domain':q['domain'], 'question_text':q['question'],
-             'reference_text':str(q.get('reference','')), 'answer_ours':q['answers'][OUR_METHOD],
-             'answer_post':q['answers'][COMPARATORS[0]],
-             'answer_qwen':q['answers'][COMPARATORS[1]],
-             'is_demo':int(bool(q.get('demo', False)))})
+              (id,domain,question_text,reference_text,answer_ours,answer_baseline,baseline_method,is_demo)
+              VALUES (:id,:domain,:question_text,:reference_text,:answer_ours,:answer_baseline,:baseline_method,:is_demo)'''),
+              {'id':str(q['id']),'domain':q['domain'],'question_text':q['question'],
+               'reference_text':str(q.get('reference','')),
+               'answer_ours':q['answers'][OUR_METHOD],
+               'answer_baseline':q['answers'][baseline],
+               'baseline_method':baseline,'is_demo':int(bool(q.get('demo',False)))})
     return len(items)
 
 
-def assign_trials(engine, seed=None):
-    """Generate immutable tasks: two rounds per participant, A/B random independently."""
+def assign_trials(engine, seed=42):
+    """Exactly ONE comparison per question: LUI-UGR vs new baseline."""
     assigned={}
     with engine.begin() as con:
-        evaluators = con.execute(text('SELECT id,domain FROM evaluators ORDER BY id')).mappings().all()
-        for e in evaluators:
-            eid=e['id']
-            existing = con.execute(text('SELECT COUNT(*) FROM trials WHERE evaluator_id=:eid'), {'eid':eid}).scalar_one()
+        evaluators=con.execute(text('SELECT id,domain FROM evaluators ORDER BY id')).mappings().all()
+        for evaluator in evaluators:
+            eid=evaluator['id']; domain=evaluator['domain']
+            existing=con.execute(text('SELECT COUNT(*) FROM trials WHERE evaluator_id=:eid'), {'eid':eid}).scalar_one()
             if existing:
-                assigned[eid] = ('existing',existing)
+                assigned[eid]=('existing',existing)
                 continue
-            qq = [dict(q) for q in con.execute(text('SELECT * FROM questions WHERE domain=:domain ORDER BY id'),
-                                               {'domain':e['domain']}).mappings()]
-            if not qq: raise ValueError(f'{e["domain"]} 没有问题，请先导入数据')
-            # Each evaluator receives independent and auditable randomized assignments.
+            rows=[dict(q) for q in con.execute(text('SELECT * FROM questions WHERE domain=:domain ORDER BY id'),
+                                               {'domain':domain}).mappings()]
+            if not rows: raise ValueError(f'{domain} 无题目，无法分配')
             rng=random.Random(f'{seed}:{eid}') if seed is not None else random.SystemRandom()
-            first=qq[:]; second=qq[:]
-            rng.shuffle(first); rng.shuffle(second)
-            if len(qq)>1 and first[-1]['id']==second[0]['id']:
-                second=second[1:]+second[:1]
-            first_comp={q['id']:rng.choice(COMPARATORS) for q in qq}
-            tasks=[(q,first_comp[q['id']]) for q in first]
-            tasks += [(q,next(x for x in COMPARATORS if x!=first_comp[q['id']])) for q in second]
-            for ordinal, (q, comp) in enumerate(tasks,1):
-                a,b=([OUR_METHOD, comp] if rng.randrange(2)==0 else [comp, OUR_METHOD])
-                lookup={OUR_METHOD:q['answer_ours'],COMPARATORS[0]:q['answer_post'],COMPARATORS[1]:q['answer_qwen']}
+            rng.shuffle(rows)
+            for ordinal,q in enumerate(rows,1):
+                comp=q['baseline_method']
+                if rng.randrange(2)==0:
+                    a,b=OUR_METHOD,comp
+                    answer_a,answer_b=q['answer_ours'],q['answer_baseline']
+                else:
+                    a,b=comp,OUR_METHOD
+                    answer_a,answer_b=q['answer_baseline'],q['answer_ours']
                 con.execute(text('''INSERT INTO trials
-                  (id,evaluator_id,ordinal,question_id,domain,comparator,method_a,method_b,
-                   question_text,reference_text,answer_a,answer_b,is_demo)
+                   (id,evaluator_id,ordinal,question_id,domain,comparator,method_a,method_b,
+                    question_text,reference_text,answer_a,answer_b,is_demo)
                    VALUES (:id,:evaluator_id,:ordinal,:question_id,:domain,:comparator,
-                   :method_a,:method_b,:question_text,:reference_text,:answer_a,:answer_b,:is_demo)'''),
-                   {'id':str(uuid.uuid4()), 'evaluator_id':eid, 'ordinal':ordinal,'question_id':q['id'],
-                    'domain':e['domain'],'comparator':comp,'method_a':a,'method_b':b,
-                    'question_text':q['question_text'],'reference_text':q['reference_text'],
-                    'answer_a':lookup[a],'answer_b':lookup[b],'is_demo':q['is_demo']})
-            assigned[eid]=('created',len(tasks))
+                           :method_a,:method_b,:question_text,:reference_text,:answer_a,:answer_b,:is_demo)'''),
+                 {'id':str(uuid.uuid4()),'evaluator_id':eid,'ordinal':ordinal,
+                  'question_id':q['id'],'domain':domain,'comparator':comp,
+                  'method_a':a,'method_b':b,'question_text':q['question_text'],
+                  'reference_text':q['reference_text'],'answer_a':answer_a,
+                  'answer_b':answer_b,'is_demo':q['is_demo']})
+            assigned[eid]=('created',len(rows))
     return assigned
 
 
@@ -198,8 +203,8 @@ def fetch_progress(engine,eid):
 def save_first_stage(engine, eid, trial_id, scores, prefs, score_max):
     for k in ('score_a','score_b'):
         v=scores.get(k)
-        if not isinstance(v,int) or isinstance(v,bool) or not (0<=v<=score_max):
-            raise ValueError(f'{k} 必须是 0–{score_max} 的整数')
+        if not isinstance(v,int) or isinstance(v,bool) or not (1<=v<=score_max):
+            raise ValueError(f'{k} 必须是 1–{score_max} 的整数')
     for k in BASE_DIMENSIONS:
         if prefs.get(k) not in CHOICES: raise ValueError('请先完成前四个维度')
     with engine.begin() as con:
@@ -246,8 +251,8 @@ def submit_evaluation(engine, eid, trial_id, scores, prefs, reason, score_max):
     # Never modify already submitted trials.
     for key in ('score_a', 'score_b'):
         value = scores.get(key)
-        if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= score_max:
-            raise ValueError(f'{key} 必须是 0–{score_max} 的整数')
+        if not isinstance(value, int) or isinstance(value, bool) or not 1 <= value <= score_max:
+            raise ValueError(f'{key} 必须是 1–{score_max} 的整数')
     for dimension in DIMENSIONS:
         if prefs.get(dimension) not in CHOICES:
             raise ValueError(f'请完成 {dimension} 维度的成对评价')
@@ -326,7 +331,7 @@ def export_rows(engine):
 def make_report(rows):
     out=[]
     for domain in ('Meta','RPG'):
-        for comparator in COMPARATORS:
+        for comparator in sorted({r['comparator'] for r in rows if r['domain']==domain}):
             subset=[r for r in rows if r['domain']==domain and r['comparator']==comparator]
             for dim in DIMENSIONS:
                 labels=[r['preference_'+dim] for r in subset]
